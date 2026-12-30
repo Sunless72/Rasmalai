@@ -2,6 +2,7 @@ import fs from "fs";
 import os from "os";
 import path from "path";
 import { fileURLToPath } from "url";
+import { AsyncLocalStorage } from "node:async_hooks";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.join(__dirname, "..");
@@ -55,11 +56,15 @@ export function loadStore() {
 }
 
 // ---------- Postgres mode ----------
+// Serverless can run several instances of the API at the same time. Each
+// instance used to keep its own copy of the store and write the whole copy
+// back, so an instance that loaded the data before a sign-up could serve an
+// old copy (login fails) or overwrite the database with it (account lost).
+// Now every request loads the latest store inside one transaction that holds
+// an advisory lock, applies its changes and commits before the response.
+const REQUEST_LOCK_ID = 742001;
+const requestContext = new AsyncLocalStorage();
 let poolPromise = null;
-let loadPromise = null;
-let storeLoaded = false;
-let saveChain = Promise.resolve();
-let pendingSaves = 0;
 
 async function getPool() {
   if (!poolPromise) {
@@ -68,7 +73,7 @@ async function getPool() {
       const pg = pgMod.default || pgMod;
       const pool = new pg.Pool({
         connectionString: DATABASE_URL,
-        max: 3,
+        max: 10,
         connectionTimeoutMillis: 8000,
         idleTimeoutMillis: 15000,
         query_timeout: 15000,
@@ -90,23 +95,58 @@ async function getPool() {
   return poolPromise;
 }
 
-export async function ensureStoreLoaded() {
-  if (!useDatabase || storeLoaded) return db;
-  if (!loadPromise) {
-    loadPromise = (async () => {
-      const pool = await getPool();
-      const { rows } = await pool.query("SELECT value FROM kv_store WHERE key = 'main'");
-      if (rows[0] && rows[0].value) {
-        db = { ...empty(), ...rows[0].value };
-      }
-      storeLoaded = true;
-    })();
-    loadPromise.catch(() => {
-      loadPromise = null;
-    });
+// Start a request: lock the store, load the latest data, return the context.
+export async function beginRequest() {
+  if (!useDatabase) return null;
+  const pool = await getPool();
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    await client.query("SET LOCAL lock_timeout = '10000ms'");
+    await client.query("SELECT pg_advisory_xact_lock($1::bigint)", [REQUEST_LOCK_ID]);
+    const { rows } = await client.query("SELECT value FROM kv_store WHERE key = 'main'");
+    db = rows[0] && rows[0].value ? { ...empty(), ...rows[0].value } : empty();
+    return { client, dirty: false, snapshot: null, done: false };
+  } catch (err) {
+    try {
+      await client.query("ROLLBACK");
+    } catch {}
+    client.release();
+    throw err;
   }
-  await loadPromise;
-  return db;
+}
+
+// Run the rest of the request inside the request context (AsyncLocalStorage).
+export function runWithStoreContext(ctx, fn) {
+  if (!ctx) return fn();
+  return requestContext.run(ctx, fn);
+}
+
+// Save + commit + release. Safe to call more than once.
+export async function finishRequest(ctx) {
+  if (!useDatabase) return;
+  const c = ctx || requestContext.getStore();
+  if (!c || c.done) return;
+  c.done = true;
+  const { client } = c;
+  try {
+    if (c.dirty && c.snapshot) {
+      await client.query(
+        "INSERT INTO kv_store (key, value, updated_at) VALUES ('main', $1::jsonb, now()) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()",
+        [c.snapshot]
+      );
+      await client.query("COMMIT");
+    } else {
+      await client.query("ROLLBACK");
+    }
+  } catch (err) {
+    console.error("[store] request commit failed:", err.message);
+    try {
+      await client.query("ROLLBACK");
+    } catch {}
+  } finally {
+    client.release();
+  }
 }
 
 export function saveStore() {
@@ -117,46 +157,42 @@ export function saveStore() {
     fs.renameSync(tmp, storePath);
     return;
   }
-  const snapshot = JSON.stringify(db);
-  pendingSaves++;
-  saveChain = saveChain
-    .then(async () => {
-      const pool = await getPool();
-      await pool.query(
-        "INSERT INTO kv_store (key, value, updated_at) VALUES ('main', $1::jsonb, now()) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()",
-        [snapshot]
-      );
-    })
-    .catch((err) => {
-      console.error("[store] saveStore failed:", err.message);
-    })
-    .finally(() => {
-      pendingSaves--;
-    });
-  return saveChain;
+  const ctx = requestContext.getStore();
+  if (ctx && !ctx.done) {
+    ctx.dirty = true;
+    ctx.snapshot = JSON.stringify(db);
+    return;
+  }
+  // A late callback (for example a push notification error) after the request
+  // finished: do not write a stale copy over the database.
+  console.warn("[store] saveStore outside of an active request ignored");
 }
 
-export function flushSaves() {
-  if (!useDatabase) return Promise.resolve();
-  const wait = async () => {
-    while (pendingSaves > 0) {
-      await saveChain;
-    }
-  };
-  return wait();
+export function flushSaves(ctx) {
+  return finishRequest(ctx);
 }
 
 export async function saveUpload(id, mime, buffer) {
+  const ctx = useDatabase ? requestContext.getStore() : null;
+  const sql =
+    "INSERT INTO uploads (id, mime, data) VALUES ($1, $2, $3) ON CONFLICT (id) DO UPDATE SET mime = EXCLUDED.mime, data = EXCLUDED.data";
+  if (ctx && !ctx.done) {
+    await ctx.client.query(sql, [id, mime || "application/octet-stream", buffer]);
+    return;
+  }
   const pool = await getPool();
-  await pool.query(
-    "INSERT INTO uploads (id, mime, data) VALUES ($1, $2, $3) ON CONFLICT (id) DO UPDATE SET mime = EXCLUDED.mime, data = EXCLUDED.data",
-    [id, mime || "application/octet-stream", buffer]
-  );
+  await pool.query(sql, [id, mime || "application/octet-stream", buffer]);
 }
 
 export async function getUpload(id) {
+  const ctx = useDatabase ? requestContext.getStore() : null;
+  const sql = "SELECT mime, data FROM uploads WHERE id = $1";
+  if (ctx && !ctx.done) {
+    const { rows } = await ctx.client.query(sql, [id]);
+    return rows[0] || null;
+  }
   const pool = await getPool();
-  const { rows } = await pool.query("SELECT mime, data FROM uploads WHERE id = $1", [id]);
+  const { rows } = await pool.query(sql, [id]);
   return rows[0] || null;
 }
 

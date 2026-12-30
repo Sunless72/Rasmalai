@@ -12,8 +12,9 @@ import {
   uid,
   getUploadsDir,
   isDatabaseEnabled,
-  ensureStoreLoaded,
-  flushSaves,
+  beginRequest,
+  finishRequest,
+  runWithStoreContext,
   saveUpload,
   getUpload,
 } from "./store.js";
@@ -47,7 +48,6 @@ const PRODUCT_TYPES = [
 ];
 
 const useDatabase = isDatabaseEnabled();
-let storeReady = !useDatabase;
 if (!useDatabase) {
   loadStore();
   seedIfEmpty();
@@ -66,31 +66,40 @@ app.use(express.json({ limit: "2mb" }));
 app.use(cookieParser());
 
 if (useDatabase) {
-  // Load the store from Postgres on the first request of this instance.
-  app.use(async (_req, res, next) => {
-    if (storeReady) return next();
-    try {
-      await ensureStoreLoaded();
-      if (!storeReady) {
-        storeReady = true;
-        seedIfEmpty();
-        ensureVapid();
-      }
-      next();
-    } catch (err) {
-      console.error("[init] store load failed:", err?.message || err);
-      res
-        .status(503)
-        .json({ error: "The store database is not reachable right now. Please try again in a moment." });
-    }
+  const isStoreRequest = (req) =>
+    req.path === "/api" || req.path.startsWith("/api/") || req.path.startsWith("/uploads/");
+
+  // Each request loads the latest store from Postgres inside a locked
+  // transaction (see store.js) and commits its changes before the response.
+  app.use((req, res, next) => {
+    if (!isStoreRequest(req)) return next();
+    beginRequest()
+      .then((ctx) => {
+        // Release the lock even if the response never goes through res.send.
+        res.on("close", () => {
+          void finishRequest(ctx);
+        });
+        runWithStoreContext(ctx, () => {
+          seedIfEmpty();
+          ensureVapid();
+          next();
+        });
+      })
+      .catch((err) => {
+        console.error("[init] store load failed:", err?.message || err);
+        if (res.headersSent) return next(err);
+        res
+          .status(503)
+          .json({ error: "The store database is not reachable right now. Please try again in a moment." });
+      });
   });
 
-  // Wait for pending Postgres writes before the response is sent
+  // Commit the request's changes before the response is sent
   // (serverless instances may freeze right after the response).
   app.use((_req, res, next) => {
     const origSend = res.send.bind(res);
     res.send = (body) => {
-      flushSaves().then(
+      finishRequest().then(
         () => origSend(body),
         () => origSend(body)
       );
