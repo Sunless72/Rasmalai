@@ -5,7 +5,18 @@ import multer from "multer";
 import path from "path";
 import fs from "fs";
 import { fileURLToPath } from "url";
-import { loadStore, getDb, saveStore, uid, getUploadsDir } from "./store.js";
+import {
+  loadStore,
+  getDb,
+  saveStore,
+  uid,
+  getUploadsDir,
+  isDatabaseEnabled,
+  ensureStoreLoaded,
+  flushSaves,
+  saveUpload,
+  getUpload,
+} from "./store.js";
 import {
   hashPassword,
   checkPassword,
@@ -35,9 +46,13 @@ const PRODUCT_TYPES = [
   "Other",
 ];
 
-loadStore();
-seedIfEmpty();
-const vapid = ensureVapid();
+const useDatabase = isDatabaseEnabled();
+let storeReady = !useDatabase;
+if (!useDatabase) {
+  loadStore();
+  seedIfEmpty();
+  ensureVapid();
+}
 
 const app = express();
 app.set("trust proxy", true);
@@ -49,16 +64,81 @@ app.use(
 );
 app.use(express.json({ limit: "2mb" }));
 app.use(cookieParser());
-app.use("/uploads", express.static(getUploadsDir()));
+
+if (useDatabase) {
+  // Load the store from Postgres on the first request of this instance.
+  app.use(async (_req, res, next) => {
+    if (storeReady) return next();
+    try {
+      await ensureStoreLoaded();
+      if (!storeReady) {
+        storeReady = true;
+        seedIfEmpty();
+        ensureVapid();
+      }
+      next();
+    } catch (err) {
+      console.error("[init] store load failed:", err?.message || err);
+      res
+        .status(503)
+        .json({ error: "The store database is not reachable right now. Please try again in a moment." });
+    }
+  });
+
+  // Wait for pending Postgres writes before the response is sent
+  // (serverless instances may freeze right after the response).
+  app.use((_req, res, next) => {
+    const origSend = res.send.bind(res);
+    res.send = (body) => {
+      flushSaves().then(
+        () => origSend(body),
+        () => origSend(body)
+      );
+      return res;
+    };
+    next();
+  });
+
+  // Uploaded images live in Postgres when there is no persistent disk.
+  app.get("/uploads/:id", async (req, res, next) => {
+    try {
+      const id = String(req.params.id || "");
+      if (!/^[A-Za-z0-9_.-]+$/.test(id) || id.includes("..")) {
+        return res.status(400).json({ error: "Invalid file name." });
+      }
+      const row = await getUpload(id);
+      if (!row) return res.status(404).json({ error: "File not found." });
+      res.set("Content-Type", row.mime || "application/octet-stream");
+      res.set("Cache-Control", "public, max-age=31536000, immutable");
+      res.send(row.data);
+    } catch (err) {
+      next(err);
+    }
+  });
+} else {
+  app.use("/uploads", express.static(getUploadsDir()));
+}
 app.use("/products", express.static(path.join(__dirname, "..", "public", "products")));
 
-const storage = multer.diskStorage({
-  destination: (_req, _file, cb) => cb(null, getUploadsDir()),
-  filename: (_req, file, cb) => {
-    const ext = path.extname(file.originalname || "").slice(0, 8) || ".jpg";
-    cb(null, `${uid("img_")}${ext}`);
-  },
-});
+const storage = useDatabase
+  ? multer.memoryStorage()
+  : multer.diskStorage({
+      destination: (_req, _file, cb) => cb(null, getUploadsDir()),
+      filename: (_req, file, cb) => {
+        const ext = path.extname(file.originalname || "").slice(0, 8) || ".jpg";
+        cb(null, `${uid("img_")}${ext}`);
+      },
+    });
+
+async function storeUpload(file) {
+  if (!file) return null;
+  if (!useDatabase) return `/uploads/${file.filename}`;
+  const rawExt = path.extname(file.originalname || "").toLowerCase();
+  const ext = /^\.[a-z0-9]{1,5}$/.test(rawExt) ? rawExt : ".jpg";
+  const id = `${uid("img_")}${ext}`;
+  await saveUpload(id, file.mimetype || "image/jpeg", file.buffer);
+  return `/uploads/${id}`;
+}
 const upload = multer({
   storage,
   limits: { fileSize: 4 * 1024 * 1024 },
@@ -93,7 +173,7 @@ function issueSession(res, { role, id }, remember, user, ip) {
 }
 
 app.get("/api/health", (_req, res) => res.json({ ok: true }));
-app.get("/api/push/public-key", (_req, res) => res.json({ publicKey: vapid.publicKey }));
+app.get("/api/push/public-key", (_req, res) => res.json({ publicKey: ensureVapid().publicKey }));
 app.get("/api/meta", (_req, res) => {
   const db = getDb();
   const locations = [
@@ -448,53 +528,13 @@ app.get("/api/retailer/products", requireRole("retailer"), (req, res) => {
   res.json(db.products.filter((p) => p.retailerId === req.auth.user.id));
 });
 
-app.post("/api/retailer/products", requireRole("retailer"), upload.single("image"), (req, res) => {
-  const db = getDb();
-  const { name, description, type, price, stock, deliveryLocations } = req.body || {};
-  if (!name || price === undefined) {
-    return res.status(400).json({ error: "Name and price are required." });
-  }
-  let locations = deliveryLocations;
-  if (typeof locations === "string") {
-    try {
-      locations = JSON.parse(locations);
-    } catch {
-      locations = locations.split(",").map((s) => s.trim()).filter(Boolean);
+app.post("/api/retailer/products", requireRole("retailer"), upload.single("image"), async (req, res) => {
+  try {
+    const db = getDb();
+    const { name, description, type, price, stock, deliveryLocations } = req.body || {};
+    if (!name || price === undefined) {
+      return res.status(400).json({ error: "Name and price are required." });
     }
-  }
-  if (!Array.isArray(locations) || !locations.length) {
-    return res.status(400).json({ error: "Add at least one delivery location (area)." });
-  }
-  const product = {
-    id: uid("pr_"),
-    retailerId: req.auth.user.id,
-    name: String(name).trim(),
-    description: String(description || "").trim(),
-    type: PRODUCT_TYPES.includes(type) ? type : "Other",
-    price: Math.max(0, Number(price) || 0),
-    stock: Math.max(0, Number(stock) || 0),
-    imageUrl: req.file ? `/uploads/${req.file.filename}` : "/products/placeholder.svg",
-    deliveryLocations: locations.map((s) => String(s).trim()).filter(Boolean),
-    createdAt: new Date().toISOString(),
-  };
-  db.products.unshift(product);
-  saveStore();
-  res.json(product);
-});
-
-app.put("/api/retailer/products/:id", requireRole("retailer"), upload.single("image"), (req, res) => {
-  const db = getDb();
-  const product = db.products.find(
-    (p) => p.id === req.params.id && p.retailerId === req.auth.user.id
-  );
-  if (!product) return res.status(404).json({ error: "Product not found." });
-  const { name, description, type, price, stock, deliveryLocations } = req.body || {};
-  if (name) product.name = String(name).trim();
-  if (description !== undefined) product.description = String(description).trim();
-  if (type && PRODUCT_TYPES.includes(type)) product.type = type;
-  if (price !== undefined) product.price = Math.max(0, Number(price) || 0);
-  if (stock !== undefined) product.stock = Math.max(0, Number(stock) || 0);
-  if (deliveryLocations !== undefined) {
     let locations = deliveryLocations;
     if (typeof locations === "string") {
       try {
@@ -503,13 +543,64 @@ app.put("/api/retailer/products/:id", requireRole("retailer"), upload.single("im
         locations = locations.split(",").map((s) => s.trim()).filter(Boolean);
       }
     }
-    if (Array.isArray(locations) && locations.length) {
-      product.deliveryLocations = locations.map((s) => String(s).trim()).filter(Boolean);
+    if (!Array.isArray(locations) || !locations.length) {
+      return res.status(400).json({ error: "Add at least one delivery location (area)." });
     }
+    const imageUrl = req.file ? await storeUpload(req.file) : "/products/placeholder.svg";
+    const product = {
+      id: uid("pr_"),
+      retailerId: req.auth.user.id,
+      name: String(name).trim(),
+      description: String(description || "").trim(),
+      type: PRODUCT_TYPES.includes(type) ? type : "Other",
+      price: Math.max(0, Number(price) || 0),
+      stock: Math.max(0, Number(stock) || 0),
+      imageUrl,
+      deliveryLocations: locations.map((s) => String(s).trim()).filter(Boolean),
+      createdAt: new Date().toISOString(),
+    };
+    db.products.unshift(product);
+    saveStore();
+    res.json(product);
+  } catch (err) {
+    console.error("[api] product create failed:", err?.message || err);
+    res.status(400).json({ error: "Could not save the product. Please try again." });
   }
-  if (req.file) product.imageUrl = `/uploads/${req.file.filename}`;
-  saveStore();
-  res.json(product);
+});
+
+app.put("/api/retailer/products/:id", requireRole("retailer"), upload.single("image"), async (req, res) => {
+  try {
+    const db = getDb();
+    const product = db.products.find(
+      (p) => p.id === req.params.id && p.retailerId === req.auth.user.id
+    );
+    if (!product) return res.status(404).json({ error: "Product not found." });
+    const { name, description, type, price, stock, deliveryLocations } = req.body || {};
+    if (name) product.name = String(name).trim();
+    if (description !== undefined) product.description = String(description).trim();
+    if (type && PRODUCT_TYPES.includes(type)) product.type = type;
+    if (price !== undefined) product.price = Math.max(0, Number(price) || 0);
+    if (stock !== undefined) product.stock = Math.max(0, Number(stock) || 0);
+    if (deliveryLocations !== undefined) {
+      let locations = deliveryLocations;
+      if (typeof locations === "string") {
+        try {
+          locations = JSON.parse(locations);
+        } catch {
+          locations = locations.split(",").map((s) => s.trim()).filter(Boolean);
+        }
+      }
+      if (Array.isArray(locations) && locations.length) {
+        product.deliveryLocations = locations.map((s) => String(s).trim()).filter(Boolean);
+      }
+    }
+    if (req.file) product.imageUrl = await storeUpload(req.file);
+    saveStore();
+    res.json(product);
+  } catch (err) {
+    console.error("[api] product update failed:", err?.message || err);
+    res.status(400).json({ error: "Could not save the product. Please try again." });
+  }
 });
 
 app.get("/api/retailer/orders", requireRole("retailer"), (req, res) => {
@@ -579,7 +670,11 @@ app.post("/api/retailer/push/subscribe", requireRole("retailer"), (req, res) => 
 });
 
 app.use((err, _req, res, _next) => {
-  res.status(400).json({ error: err.message || "Request failed." });
+  const isDbError = err && typeof err.severity === "string";
+  if (isDbError) console.error("[api] db error:", err.message);
+  res.status(400).json({
+    error: isDbError ? "Something went wrong. Please try again." : err.message || "Request failed.",
+  });
 });
 
 if (isProd) {
