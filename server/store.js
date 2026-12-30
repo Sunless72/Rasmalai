@@ -1,10 +1,18 @@
 import fs from "fs";
+import os from "os";
 import path from "path";
 import { fileURLToPath } from "url";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const dataDir = path.join(__dirname, "..", "data");
+const rootDir = path.join(__dirname, "..");
+const vercelTmp = process.env.VERCEL ? path.join(os.tmpdir(), "rasmalai") : null;
+const dataDir = vercelTmp ? path.join(vercelTmp, "data") : path.join(rootDir, "data");
+const uploadsDir = vercelTmp ? path.join(vercelTmp, "uploads") : path.join(rootDir, "uploads");
 const storePath = path.join(dataDir, "store.json");
+
+export function getUploadsDir() {
+  return uploadsDir;
+}
 
 const empty = () => ({
   customers: [],
@@ -21,7 +29,7 @@ let db = empty();
 
 export function loadStore() {
   fs.mkdirSync(dataDir, { recursive: true });
-  fs.mkdirSync(path.join(__dirname, "..", "uploads"), { recursive: true });
+  fs.mkdirSync(uploadsDir, { recursive: true });
   if (fs.existsSync(storePath)) {
     try {
       db = { ...empty(), ...JSON.parse(fs.readFileSync(storePath, "utf8")) };

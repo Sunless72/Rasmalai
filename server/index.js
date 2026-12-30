@@ -5,7 +5,7 @@ import multer from "multer";
 import path from "path";
 import fs from "fs";
 import { fileURLToPath } from "url";
-import { loadStore, getDb, saveStore, uid } from "./store.js";
+import { loadStore, getDb, saveStore, uid, getUploadsDir } from "./store.js";
 import {
   hashPassword,
   checkPassword,
@@ -49,11 +49,11 @@ app.use(
 );
 app.use(express.json({ limit: "2mb" }));
 app.use(cookieParser());
-app.use("/uploads", express.static(path.join(__dirname, "..", "uploads")));
+app.use("/uploads", express.static(getUploadsDir()));
 app.use("/products", express.static(path.join(__dirname, "..", "public", "products")));
 
 const storage = multer.diskStorage({
-  destination: (_req, _file, cb) => cb(null, path.join(__dirname, "..", "uploads")),
+  destination: (_req, _file, cb) => cb(null, getUploadsDir()),
   filename: (_req, file, cb) => {
     const ext = path.extname(file.originalname || "").slice(0, 8) || ".jpg";
     cb(null, `${uid("img_")}${ext}`);
@@ -590,6 +590,10 @@ if (isProd) {
   }
 }
 
-app.listen(PORT, () => {
-  console.log(`Olive Grove API on http://localhost:${PORT}`);
-});
+if (!process.env.VERCEL) {
+  app.listen(PORT, () => {
+    console.log(`Olive Grove API on http://localhost:${PORT}`);
+  });
+}
+
+export default app;
