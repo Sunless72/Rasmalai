@@ -1,0 +1,14 @@
+node_modules
+dist
+.DS_Store
+*.local
+.env
+.env.*
+!.env.example
+data/store.json
+data/store.json.tmp
+uploads/*
+!uploads/.gitkeep
+!public/products/
+desktop.ini
+Thumbs.db
